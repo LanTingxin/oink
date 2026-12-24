@@ -86,7 +86,7 @@ pub(crate) fn modifier_flags(mac: MacKeyCode) -> Option<(CGEventFlags, u64)> {
     })
 }
 
-struct Source(CFRetained<CGEventSource>);
+pub(super) struct Source(pub(super) CFRetained<CGEventSource>);
 // SAFETY: CGEventSource 是不可变使用的 CF 对象（创建后只读），CoreGraphics 允许跨线程使用。
 unsafe impl Send for Source {}
 // SAFETY: 同上。

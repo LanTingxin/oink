@@ -40,6 +40,7 @@ pub(crate) fn due(last: Option<Instant>, now: Instant) -> bool {
 struct State {
     last: Option<Instant>,
     last_idle: Option<Instant>,
+    idle_carrier: super::idle_pulse::Carrier,
     /// 上次返回的断言 ID（0 = 没有）。
     id: u32,
 }
@@ -111,10 +112,6 @@ impl OrdinaryActivity {
         if !due(st.last_idle, now) || !super::session::idle_refresh_allowed() {
             return Ok(false);
         }
-        let event = CGEvent::new(Some(source))
-            .ok_or_else(|| InputError::Platform("CGEventCreate idle activity failed".into()))?;
-        CGEvent::set_type(Some(&event), CGEventType::Null);
-        CGEvent::set_integer_value_field(Some(&event), CGEventField::EventSourceUserData, super::inject::MAGIC);
         // DeclareUserActivity 点亮屏幕，但不重置 HIDIdleTime。loginwindow 的屏保计时
         // 另由 idle_pulse 刷新 CGS session idle；不能用 HIDIdleTime 代替它。
         // 因此声明后在 HID 层补一个 Null：不移动光标，也没有 hover/按键/按钮语义；来源 PID
@@ -123,11 +120,18 @@ impl OrdinaryActivity {
         // 释放后约 12 秒便进入屏保。idle_pulse 按真实输入刷新 CGS，停止操作后自然计时。
         // macOS 26 探针验证 HID 重置、坐标/隐藏光标不变；macOS 14.7.8 已签名服务验证 HID 重置。
         // The observed lock-screen behavior is not guaranteed across all OS versions.
-        CGEvent::post(CGEventTapLocation::HIDEventTap, Some(&event));
-        super::idle_pulse::request();
-        st.last_idle = Some(now);
-        tracing::debug!("posted group idle activity (tagged HID Null event)");
-        Ok(true)
+        // Drain objects autoreleased by CGEventPost on this worker thread.
+        objc2::rc::autoreleasepool(|_| {
+            let event = CGEvent::new(Some(source))
+                .ok_or_else(|| InputError::Platform("CGEventCreate idle activity failed".into()))?;
+            CGEvent::set_type(Some(&event), CGEventType::Null);
+            CGEvent::set_integer_value_field(Some(&event), CGEventField::EventSourceUserData, super::inject::MAGIC);
+            CGEvent::post(CGEventTapLocation::HIDEventTap, Some(&event));
+            st.idle_carrier.request();
+            st.last_idle = Some(now);
+            tracing::debug!("posted group idle activity (tagged HID Null event)");
+            Ok(true)
+        })
     }
 
     /// 物理输入、组内通知或远端事件注入时调用：共享限流与断言。

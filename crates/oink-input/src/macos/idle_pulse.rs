@@ -103,24 +103,37 @@ pub(super) fn remove(run_loop: &CFRunLoop) {
     });
 }
 
-/// Called only by ResetUserIdle after genuine local/peer input, never a timer,
-/// audio declaration or a mirrored power assertion. No modifier snapshot is queued.
-pub(super) fn request() {
-    if !AVAILABLE.load(Ordering::Acquire) {
-        return;
+/// macOS 27.2.1 retains one shared mapping per private source after release.
+/// Keep a single source for this activity owner's lifetime.
+#[derive(Default)]
+pub(super) struct Carrier(Option<super::inject::Source>);
+
+impl Carrier {
+    fn event(&mut self) -> Option<CFRetained<CGEvent>> {
+        let source = match &mut self.0 {
+            Some(source) => source,
+            slot @ None => {
+                let source = CGEventSource::new(CGEventSourceStateID::Private)?;
+                // Configure suppression before sharing the source.
+                CGEventSource::set_local_events_suppression_interval(Some(&source), 0.0);
+                slot.insert(super::inject::Source(source))
+            }
+        };
+        let event = CGEvent::new(Some(&source.0))?;
+        CGEvent::set_type(Some(&event), CGEventType::Null);
+        CGEvent::set_integer_value_field(Some(&event), CGEventField::EventSourceUserData, TAG);
+        Some(event)
     }
-    let Some(source) = CGEventSource::new(CGEventSourceStateID::Private) else {
-        return;
-    };
-    // Match the native probe and ordinary injector: a carrier must not start a
-    // local-input suppression interval. This source posts only Null at Session.
-    CGEventSource::set_local_events_suppression_interval(Some(&source), 0.0);
-    let Some(event) = CGEvent::new(Some(&source)) else {
-        return;
-    };
-    CGEvent::set_type(Some(&event), CGEventType::Null);
-    CGEvent::set_integer_value_field(Some(&event), CGEventField::EventSourceUserData, TAG);
-    CGEvent::post(CGEventTapLocation::SessionEventTap, Some(&event));
+
+    /// Called only by ResetUserIdle after genuine local/peer input, never a timer,
+    /// audio declaration or a mirrored power assertion. No modifier snapshot is queued.
+    pub(super) fn request(&mut self) {
+        if AVAILABLE.load(Ordering::Acquire)
+            && let Some(event) = self.event()
+        {
+            CGEvent::post(CGEventTapLocation::SessionEventTap, Some(&event));
+        }
+    }
 }
 
 fn admit(last: Option<Instant>, now: Instant, available: bool, allowed: bool) -> bool {
@@ -230,6 +243,23 @@ unsafe extern "C-unwind" fn filter_callback(
 mod tests {
     use super::*;
     use std::time::Duration;
+
+    #[test]
+    fn carrier_reuses_private_source_and_creates_fresh_tagged_events() {
+        let mut carrier = Carrier::default();
+        let first = carrier.event().unwrap();
+        let source = CFRetained::as_ptr(&carrier.0.as_ref().unwrap().0);
+        let second = carrier.event().unwrap();
+        assert_eq!(CFRetained::as_ptr(&carrier.0.as_ref().unwrap().0), source);
+        assert_ne!(CFRetained::as_ptr(&first), CFRetained::as_ptr(&second));
+        for event in [&*first, &*second] {
+            assert_eq!(CGEvent::r#type(Some(event)), CGEventType::Null);
+            assert_eq!(
+                CGEvent::integer_value_field(Some(event), CGEventField::EventSourceUserData),
+                TAG
+            );
+        }
+    }
 
     #[test]
     fn disabled_filter_recovers_immediately_and_failed_recovery_stays_closed() {
